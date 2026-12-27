@@ -4,7 +4,8 @@
 #
 # 产物：一个自包含的 `git` 可执行文件，在 Android 上开箱即用：
 #   * DNS：c-ares 自包含解析 + 公共 DNS 兜底（不依赖 Android 解析器/resolv.conf）
-#   * HTTPS 根证书：内嵌进二进制（不依赖 /etc/ssl/certs）
+#   * HTTPS 根证书：优先使用 Android 系统证书库（系统证书签发的链始终信任），
+#     读不到系统证书时回落到内嵌进二进制的 CA bundle
 #   * git 子进程（index-pack / upload-pack / receive-pack / remote-http ...）
 #     通过 /proc/self/exe 重执行自身（不依赖 PATH 里的系统 git）
 #
@@ -112,8 +113,9 @@ unpack cares.tar.gz c-ares-1.27.0
   && CC=musl-gcc ./configure --prefix="$PREFIX" --disable-shared --enable-static CPPFLAGS="$IDIRAFTER" >/dev/null \
   && make -j"$JOBS" >/dev/null && make install >/dev/null )
 
-echo "---- 2.6 curl（启用 c-ares）----"
+echo "---- 2.6 curl（启用 c-ares + Android 系统证书支持）----"
 unpack curl.tar.gz curl-8.6.0
+( cd "$SRC/curl-8.6.0" && patch -p1 -s < "$SCRIPT_DIR/patches/curl-8.6.0-android-ca.patch" )
 ( cd "$SRC/curl-8.6.0" \
   && CC=musl-gcc ./configure --prefix="$PREFIX" \
        --disable-shared --enable-static \

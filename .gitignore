@@ -1,2 +1,4 @@
 work/
+work-ndk/
+dist/
 *.o

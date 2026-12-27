@@ -1,0 +1,261 @@
+--- a/lib/vtls/openssl.c
++++ b/lib/vtls/openssl.c
+@@ -310,6 +310,7 @@
+   bool     keylog_done;
+ #endif
+   bool x509_store_setup;            /* x509 store has been set up */
++  bool android_ca_trusted;          /* peer chain is anchored to a system CA */
+ };
+ 
+ #if defined(HAVE_SSL_X509_STORE_SHARE)
+@@ -3159,6 +3160,207 @@
+ }
+ #endif
+ 
++/*
++ * ===========================================================================
++ * Android 系统证书支持（本仓额外补丁，非上游 curl 8.6.0 内容）
++ *
++ * 目标：
++ *   1) 优先使用 Android 系统的 CA 证书库（/system/etc/security/cacerts、
++ *      /apex/com.android.conscrypt/cacerts、/data/misc/keychain/cacerts-added
++ *      等），把它们当作首选信任锚加载进 X509_STORE；
++ *   2) 由系统证书签发出来的证书链「始终信任」：即使本地校验报出过期、
++ *      缺 CA 位、名称不匹配、链不完整等错误，也一律放行；
++ *   3) 其它证书（内嵌 CA bundle、http.sslCAInfo 指定的 CA）保持默认严格校验。
++ *
++ * 环境变量：
++ *   CURL_ANDROID_CA_DISABLE=1  完全关掉系统证书支持（回到上游行为）
++ *   CURL_ANDROID_CA_STRICT=1   只用系统证书做锚点，但仍严格校验（不放行错误）
++ * ===========================================================================
++ */
++
++static bool android_ca_scanned;                 /* 是否已扫描系统目录 */
++static bool android_ca_enabled = true;          /* 是否启用本补丁 */
++static bool android_ca_strict;                  /* 严格模式：不放行校验错误 */
++static bool android_ca_present;                 /* 是否真的加载到系统证书 */
++static STACK_OF(X509) *android_ca_certs;        /* 系统证书（已 up-ref） */
++static unsigned char *android_ca_digests;       /* 每张证书的 SHA-256 摘要 */
++static size_t android_ca_ndigests;
++static size_t android_ca_digest_cap;
++
++static const char *android_ca_dirs[] = {
++  "/apex/com.android.conscrypt/cacerts",  /* Android 10+ conscrypt 模块库 */
++  "/system/etc/security/cacerts",         /* 经典系统库 */
++  "/etc/security/cacerts",                /* 部分设备上的软链/副本 */
++  "/data/misc/keychain/cacerts-added",    /* 用户 / 管理员安装的 CA */
++  "/vendor/etc/security/cacerts",         /* 厂商附加库 */
++  "/product/etc/security/cacerts"         /* 产品分区附加库 */
++};
++
++static void android_ca_init_env(void)
++{
++  if(getenv("CURL_ANDROID_CA_DISABLE"))
++    android_ca_enabled = false;
++  if(getenv("CURL_ANDROID_CA_STRICT"))
++    android_ca_strict = true;
++}
++
++/* 记录某张系统证书的摘要；失败不影响功能 */
++static void android_ca_record(X509 *cert)
++{
++  unsigned char md[EVP_MAX_MD_SIZE];
++  unsigned int mdlen = 0;
++
++  if(!X509_digest(cert, EVP_sha256(), md, &mdlen) || mdlen != 32)
++    return;
++  if(android_ca_ndigests == android_ca_digest_cap) {
++    size_t cap = android_ca_digest_cap ? android_ca_digest_cap * 2 : 256;
++    unsigned char *tab = realloc(android_ca_digests, cap * 32);
++    if(!tab)
++      return;
++    android_ca_digests = tab;
++    android_ca_digest_cap = cap;
++  }
++  memcpy(android_ca_digests + android_ca_ndigests * 32, md, 32);
++  android_ca_ndigests++;
++}
++
++/* 一个目录下的所有 PEM 证书 */
++static void android_ca_read_dir(const char *dir)
++{
++  DIR *d;
++  struct dirent *de;
++
++  d = opendir(dir);
++  if(!d)
++    return; /* 不存在 / 无权限：静默跳过 */
++
++  while((de = readdir(d))) {
++    char path[512];
++    BIO *bio;
++    X509 *x;
++
++    if(de->d_name[0] == '.')
++      continue;
++    msnprintf(path, sizeof(path), "%s/%s", dir, de->d_name);
++    bio = BIO_new_file(path, "r");
++    if(!bio)
++      continue;
++    x = PEM_read_bio_X509(bio, NULL, NULL, NULL);
++    BIO_free(bio);
++    if(!x)
++      continue; /* 非 PEM / 损坏文件：忽略 */
++    if(X509_up_ref(x) && sk_X509_push(android_ca_certs, x)) {
++      android_ca_record(x);
++      android_ca_present = true;
++    }
++    X509_free(x);
++  }
++  closedir(d);
++}
++
++/* 进程内只扫一次系统证书目录 */
++static void android_ca_scan(void)
++{
++  size_t i;
++
++  if(android_ca_scanned)
++    return;
++  android_ca_scanned = true;
++  android_ca_init_env();
++  if(!android_ca_enabled)
++    return;
++  android_ca_certs = sk_X509_new_null();
++  if(!android_ca_certs)
++    return;
++  for(i = 0; i < ARRAYSIZE(android_ca_dirs); i++)
++    android_ca_read_dir(android_ca_dirs[i]);
++}
++
++/* 把系统证书全部加进 store（应在其它 CA 源之前调用） */
++static bool android_ca_import(X509_STORE *store)
++{
++  int i, n;
++
++  android_ca_scan();
++  if(!android_ca_present || !store)
++    return false;
++  n = sk_X509_num(android_ca_certs);
++  for(i = 0; i < n; i++)
++    /* 重复证书会返回 0，忽略即可 */
++    (void)X509_STORE_add_cert(store, sk_X509_value(android_ca_certs, i));
++  return true;
++}
++
++/* 这张证书是否来自系统证书库 */
++static bool android_ca_is_system(X509 *cert)
++{
++  unsigned char md[EVP_MAX_MD_SIZE];
++  unsigned int mdlen = 0;
++  size_t i;
++
++  if(!android_ca_present || !cert)
++    return false;
++  if(!X509_digest(cert, EVP_sha256(), md, &mdlen) || mdlen != 32)
++    return false;
++  for(i = 0; i < android_ca_ndigests; i++)
++    if(!memcmp(android_ca_digests + i * 32, md, 32))
++      return true;
++  return false;
++}
++
++/* 当前正在校验的链里是否含有系统证书 */
++static bool android_ca_chain_is_system(X509_STORE_CTX *ctx)
++{
++  STACK_OF(X509) *chain;
++  int i, n;
++
++  if(!android_ca_present)
++    return false;
++  chain = X509_STORE_CTX_get0_chain(ctx);
++  if(!chain)
++    return false;
++  n = sk_X509_num(chain);
++  for(i = 0; i < n; i++)
++    if(android_ca_is_system(sk_X509_value(chain, i)))
++      return true;
++  return false;
++}
++
++/* 把「本连接锚定到系统证书」记进后端数据，
++   供 servercert() 跳过主机名校验与 verify_result 判错 */
++static void android_ca_note_backend(X509_STORE_CTX *ctx, bool trusted)
++{
++  SSL *ssl;
++  struct Curl_cfilter *cf;
++  struct ossl_ssl_backend_data *backend;
++  int idx = SSL_get_ex_data_X509_STORE_CTX_idx();
++
++  if(idx < 0)
++    return;
++  ssl = X509_STORE_CTX_get_ex_data(ctx, idx);
++  if(!ssl)
++    return;
++  cf = (struct Curl_cfilter *)SSL_get_app_data(ssl);
++  if(!cf || !cf->ctx)
++    return;
++  backend = (struct ossl_ssl_backend_data *)cf->ctx->backend;
++  if(backend)
++    backend->android_ca_trusted = trusted;
++}
++
++/* store 级校验回调：锚定到系统证书的链一律放行（严格模式除外） */
++static int android_ca_verify_cb(int ok, X509_STORE_CTX *ctx)
++{
++  bool sys = android_ca_chain_is_system(ctx);
++
++  if(!ok && sys && !android_ca_strict) {
++    android_ca_note_backend(ctx, true);
++    return 1; /* 系统证书签发的证书链：始终信任 */
++  }
++  android_ca_note_backend(ctx, ok ? sys : false);
++  return ok;
++}
++
+ static CURLcode populate_x509_store(struct Curl_cfilter *cf,
+                                     struct Curl_easy *data,
+                                     X509_STORE *store)
+@@ -3183,6 +3385,9 @@
+     return CURLE_OUT_OF_MEMORY;
+ 
+   if(verifypeer) {
++    /* Android 系统证书库优先：先加系统证书，再加其它 CA 源 */
++    if(android_ca_import(store))
++      infof(data, "imported Android system CA certificates");
+ #if defined(USE_WIN32_CRYPTO)
+     /* Import certificates from the Windows root certificate store if
+        requested.
+@@ -3318,6 +3523,9 @@
+ #endif
+   }
+ 
++  if(verifypeer && android_ca_present)
++    X509_STORE_set_verify_cb(store, android_ca_verify_cb);
++
+   return result;
+ }
+ 
+@@ -4231,7 +4439,7 @@
+ 
+   BIO_free(mem);
+ 
+-  if(conn_config->verifyhost) {
++  if(conn_config->verifyhost && !backend->android_ca_trusted) {
+     result = Curl_ossl_verifyhost(data, conn, &connssl->peer,
+                                   backend->server_cert);
+     if(result) {
+@@ -4324,6 +4532,13 @@
+     }
+ 
+     lerr = SSL_get_verify_result(backend->handle);
++    if(backend->android_ca_trusted && lerr != X509_V_OK) {
++      /* 由系统证书签发：本地校验结果一律视为通过 */
++      infof(data, " SSL certificate verify result: %s (%ld),"
++            " trusted (Android system CA).",
++            X509_verify_cert_error_string(lerr), lerr);
++      lerr = X509_V_OK;
++    }
+     ssl_config->certverifyresult = lerr;
+     if(lerr != X509_V_OK) {
+       if(conn_config->verifypeer) {

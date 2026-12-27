@@ -1,0 +1,66 @@
+--- a/ident.c
++++ b/ident.c
+@@ -42,8 +42,21 @@
+ {
+ 	struct passwd *pw;
+ 
++#ifdef __ANDROID__
++	/*
++	 * Android 没有 NSS/passwd 数据库：静态链接进来的 getpwuid() 只会
++	 * 扫 /system/etc/passwd，拿不到 app uid 的条目，并且返回的
++	 * struct passwd 字段在 bionic 上可能是野指针（copy_gecos 读它即崩）。
++	 * 这里直接走 fallback，"unknown" 即可，真正的名字从 core 配置/
++	 * GIT_COMMITTER_NAME 来。
++	 */
++	pw = NULL;
++	if (is_bogus)
++		*is_bogus = 1;
++#else
+ 	errno = 0;
+ 	pw = getpwuid(getuid());
++#endif
+ 	if (!pw) {
+ 		static struct passwd fallback;
+ 		fallback.pw_name = "unknown";
+--- a/run-command.c
++++ b/run-command.c
+@@ -410,7 +410,11 @@
+ 	strvec_push(out, SHELL_PATH);
+ 
+ 	if (cmd->git_cmd) {
+-		prepare_git_cmd(out, cmd->args.v);
++		/* Single-file build: re-exec the current binary as the "git"
++		 * wrapper so no separate `git` needs to be on PATH (important on
++		 * Android, which has no system git). */
++		strvec_push(out, "/proc/self/exe");
++		strvec_pushv(out, cmd->args.v);
+ 	} else if (cmd->use_shell) {
+ 		prepare_shell_cmd(out, cmd->args.v);
+ 	} else {
+@@ -513,9 +517,15 @@
+ #else
+ 	CHECK_BUG(pthread_sigmask(SIG_SETMASK, &all, &as->old),
+ 		"blocking all signals");
++#if defined(__ANDROID__)
++	/* bionic 没有 pthread_setcancelstate/PTHREAD_CANCEL_DISABLE：
++	 * 线程取消在 Android 上也无从触发，这里退化为只屏蔽信号。 */
++	as->cs = 0;
++#else
+ 	CHECK_BUG(pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &as->cs),
+ 		"disabling cancellation");
+ #endif
++#endif
+ }
+ 
+ static void atfork_parent(struct atfork_state *as)
+@@ -524,8 +534,10 @@
+ 	if (sigprocmask(SIG_SETMASK, &as->old, NULL))
+ 		die_errno("sigprocmask");
+ #else
++#if !defined(__ANDROID__)
+ 	CHECK_BUG(pthread_setcancelstate(as->cs, NULL),
+ 		"re-enabling cancellation");
++#endif
+ 	CHECK_BUG(pthread_sigmask(SIG_SETMASK, &as->old, NULL),
+ 		"restoring signal mask");
+ #endif
